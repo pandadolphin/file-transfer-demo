@@ -83,7 +83,7 @@ static int check_error(const struct message *msg)
             uint16_t elen;
             memcpy(&elen, msg->payload, 2);
             elen = ntohs(elen);
-            if (elen > 0 && 2 + elen <= msg->payload_len) {
+            if (elen > 0 && 2 + (uint32_t)elen <= msg->payload_len) {
                 size_t copy = elen < sizeof(errbuf) - 1
                     ? elen : sizeof(errbuf) - 1;
                 memcpy(errbuf, msg->payload + 2, copy);
@@ -200,7 +200,7 @@ static int download_file(int sockfd, const char *filename,
         memcpy(&chunk_len, msg.payload + 4, 2);
         chunk_len = ntohs(chunk_len);
 
-        if (6 + chunk_len > msg.payload_len) {
+        if (6 + (uint32_t)chunk_len > msg.payload_len) {
             LOG_ERR("chunk payload mismatch");
             msg_free(&msg);
             goto cleanup;

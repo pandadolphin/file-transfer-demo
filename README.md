@@ -42,8 +42,8 @@ make test   # runs integration test suite (13 tests, Python 3.9+)
 make clean  # removes binaries
 ```
 
-Tested on macOS 15 (Apple Clang) and should work on any POSIX system with a
-C11 compiler.
+Tested on macOS 15 (Apple Clang) and Ubuntu on WSL2 (GCC). Should work on any
+POSIX system with a C11 compiler.
 
 ## Usage
 

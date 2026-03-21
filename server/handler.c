@@ -54,7 +54,7 @@ static int handle_file_request(int fd, const char *serve_dir,
     memcpy(&name_len, payload, 2);
     name_len = ntohs(name_len);
 
-    if (name_len == 0 || 2 + name_len > payload_len) {
+    if (name_len == 0 || 2 + (uint32_t)name_len > payload_len) {
         send_error(fd, "malformed request: bad filename length");
         goto cleanup;
     }

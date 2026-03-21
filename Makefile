@@ -1,5 +1,5 @@
 CC      = gcc
-CFLAGS  = -std=c11 -Wall -Wextra -Werror -g -O2 -Icommon -Iserver
+CFLAGS  = -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -g -O2 -Icommon -Iserver
 LDFLAGS = -lpthread
 
 COMMON_SRC = common/protocol.c
