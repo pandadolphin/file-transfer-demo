@@ -1,0 +1,33 @@
+---
+BasedOnStyle: LLVM
+Language: Cpp
+Standard: c++20
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 100
+AccessModifierOffset: -4
+PointerAlignment: Left
+ReferenceAlignment: Left
+AlignAfterOpenBracket: Align
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+BreakBeforeBraces: Attach
+NamespaceIndentation: None
+FixNamespaceComments: true
+IncludeBlocks: Regroup
+IncludeCategories:
+  - Regex:           '^"ftd/'
+    Priority:        1
+  - Regex:           '^".*"'
+    Priority:        2
+  - Regex:           '^<[^/.]+>'
+    Priority:        4
+  - Regex:           '^<.*\.h>'
+    Priority:        3
+  - Regex:           '.*'
+    Priority:        5
+SortIncludes: CaseInsensitive
+SpaceAfterTemplateKeyword: true
+SpaceBeforeParens: ControlStatements

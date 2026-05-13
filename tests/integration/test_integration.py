@@ -2,7 +2,7 @@
 """
 Integration test suite for fservd/fget file transfer system.
 
-Covers 13 end-to-end scenarios with structured subprocess management,
+Covers 17 end-to-end scenarios with structured subprocess management,
 temporary file handling, protocol-level validation, and concurrent workload
 checks.
 
@@ -31,8 +31,10 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-FSERVD = PROJECT_ROOT / "fservd"
-FGET = PROJECT_ROOT / "fget"
+# CMake-driven runs set FSERVD_BIN / FGET_BIN to the freshly built executables.
+# Falling back to PROJECT_ROOT preserves the original test invocation pattern.
+FSERVD = Path(os.environ.get("FSERVD_BIN") or (PROJECT_ROOT / "fservd"))
+FGET = Path(os.environ.get("FGET_BIN") or (PROJECT_ROOT / "fget"))
 
 
 def random_port() -> int:
@@ -448,6 +450,115 @@ class TestFileTransfer(unittest.TestCase):
         # Verify server is still alive
         result = self.fget("-f", "small.txt", "-o", str(self.out_path("post_timeout.txt")))
         self.assertEqual(result.returncode, 0, "server crashed after idle timeout")
+
+    def test_14_malformed_file_request_trailing_payload(self):
+        """Malformed file request with trailing payload"""
+        import socket as sock
+        import struct
+
+        s = sock.socket(sock.AF_INET, sock.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(("localhost", self.port))
+
+        name = b"small.txt"
+        payload = struct.pack("!H", len(name)) + name + b"extra"
+        frame = struct.pack("!I", 1 + len(payload)) + bytes([0x01]) + payload
+        s.sendall(frame)
+
+        data = s.recv(4096)
+        s.close()
+
+        self.assertGreaterEqual(len(data), 5, "no response from server")
+        self.assertEqual(data[4], 0x05, f"expected MSG_ERROR, got 0x{data[4]:02x}")
+
+        result = self.fget("-f", "small.txt", "-o", str(self.out_path("post_trailing.txt")))
+        self.assertEqual(result.returncode, 0, "server crashed after malformed file request")
+
+    def test_15_rejects_full_file_over_32bit_offset_limit(self):
+        """Full transfer rejects files beyond 32-bit offsets"""
+        sparse = self.serve_path("too_large.bin")
+        out = self.out_path("too_large.bin")
+        with open(sparse, "wb") as fp:
+            fp.truncate((1 << 32) + 1)
+
+        try:
+            result = self.fget("-f", "too_large.bin", "-o", str(out))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(out.exists(), "oversize transfer should not create output")
+            self.assertFalse(Path(f"{out}.part").exists(), "stale .part left behind")
+        finally:
+            sparse.unlink(missing_ok=True)
+
+    def test_16_client_rejects_bad_file_data_offset(self):
+        """Client rejects out-of-order FILE_DATA offset"""
+        import binascii
+        import socket as sock
+        import struct
+        import threading
+
+        proxy_port = random_port()
+        listen_sock = sock.socket(sock.AF_INET, sock.SOCK_STREAM)
+        listen_sock.setsockopt(sock.SOL_SOCKET, sock.SO_REUSEADDR, 1)
+        listen_sock.bind(("localhost", proxy_port))
+        listen_sock.listen(1)
+        listen_sock.settimeout(10)
+
+        def send_frame(conn, msg_type, payload):
+            frame = struct.pack("!I", 1 + len(payload)) + bytes([msg_type]) + payload
+            conn.sendall(frame)
+
+        def fake_server():
+            try:
+                conn, _ = listen_sock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.recv(4096)
+                    body = b"A"
+                    crc = binascii.crc32(body) & 0xFFFFFFFF
+                    send_frame(conn, 0x02, struct.pack("!QI", len(body), crc))
+                    send_frame(conn, 0x03, struct.pack("!IH", 1, len(body)) + body)
+                    send_frame(conn, 0x04, struct.pack("!I", crc))
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=fake_server, daemon=True)
+        thread.start()
+
+        out = self.out_path("bad_offset.bin")
+        result = subprocess.run(
+            [str(FGET), "-h", "localhost", "-p", str(proxy_port),
+             "-f", "small.txt", "-o", str(out)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+
+        thread.join(timeout=5)
+        listen_sock.close()
+
+        self.assertNotEqual(result.returncode, 0, "fget accepted a bad offset")
+        self.assertFalse(out.exists(), "bad offset should not create output")
+        self.assertFalse(Path(f"{out}.part").exists(), "stale .part left behind")
+
+    def test_17_rejects_partial_port_parse(self):
+        """CLI rejects partially parsed port values"""
+        client_result = run_fget(
+            "-h", "localhost",
+            "-p", "123abc",
+            "-f", "small.txt",
+            "-o", str(self.out_path("bad_port.txt")),
+        )
+        self.assertNotEqual(client_result.returncode, 0)
+
+        server_result = subprocess.run(
+            [str(FSERVD), "-d", self.serve_dir, "-p", "123abc"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        self.assertNotEqual(server_result.returncode, 0)
 
 
 if __name__ == "__main__":

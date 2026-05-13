@@ -1,49 +1,57 @@
-# Firmware Distribution Server — fservd / fget
+# Firmware Distribution Server — fservd / fget (C++20)
 
-A file transfer client and server in C, designed for distributing firmware images
-and configuration files to devices on a production line.
+A small file-transfer client and server in modern C++20, designed for
+distributing firmware images and configuration files to devices on a
+production line. This is the `development/modern-cplusplus` branch: a ground-up
+rewrite of the original C11 implementation, preserving wire-protocol
+compatibility byte-for-byte while exercising the C++20 toolbox.
 
 ## Scenario & Motivation
 
-This system is designed for a specific use case: a **factory test environment**
-where wireless audio devices (earbuds, headsets) are being programmed on a
-production line. A central server holds firmware images and configuration files;
-multiple test stations connect concurrently to download the files they need.
+The target use case is a **factory test environment** where wireless audio
+devices are programmed on a production line. A central server holds firmware
+images and configuration files; multiple test stations download what they
+need concurrently.
 
-Between production batches, firmware images are updated with minor revisions —
-only a few kilobytes change in a multi-megabyte binary. The **delta transfer**
-feature (described below) exploits this pattern to dramatically reduce network
-usage: instead of transferring the entire file again, only the changed blocks
-are sent.
-
-## Clarifying Questions & Assumptions
-
-In a real client engagement, I would seek clarification on the following before
-committing to a design. In the absence of client input, I have made the following
-assumptions:
-
-| Question | Assumed Answer | Impact on Design |
-|---|---|---|
-| Typical file sizes? | 64KB – 4MB | Chunk size (32KB), max message size (8MB) |
-| Max concurrent connections? | ~20 test stations | Thread-per-connection (not epoll/thread pool) |
-| Server/client platform? | POSIX (Linux/macOS) | Uses pthreads, standard socket API |
-| Is file integrity critical? | Yes — corrupt firmware bricks devices | CRC32 verification on every transfer |
-| How often do files change? | Minor revisions between batches | Delta transfer is the key optimization |
-| Filename format? | ASCII, flat directory, no subdirectories | Simple validation, no path resolution |
+Between production batches, firmware images receive minor revisions — only a
+few kilobytes change in a multi-megabyte binary. The **delta transfer**
+feature exploits this: instead of resending the entire file, only the
+changed 4 KB blocks travel the wire. A 1 MB image with 10 changed bytes
+becomes ~8 KB on the network — a 99% bandwidth reduction.
 
 ## Building
 
-Requirements: GCC (or Clang), pthreads, POSIX system. Python 3.9+ is required
-to run the integration tests. No external libraries.
+Requirements: a C++20 toolchain (GCC 10+, Clang 12+, Apple Clang 14+), CMake
+3.20+, Ninja, `{fmt}`, and Python 3.9+ for the integration tests. GoogleTest is
+fetched via CMake `FetchContent` only when tests are built.
+
+On WSL2 Ubuntu 22.04, the distro GCC 11 standard library does not provide
+`std::format`, so this project uses the packaged `{fmt}` library instead:
 
 ```bash
-make        # builds fservd and fget
-make test   # runs integration test suite (13 tests, Python 3.9+)
-make clean  # removes binaries
+sudo apt update
+sudo apt install -y build-essential cmake ninja-build libfmt-dev python3
 ```
 
-Tested on macOS 15 (Apple Clang) and should work on any POSIX system with a
-C11 compiler.
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+This produces `build/fservd`, `build/fget`, and runs the full test suite —
+16 GoogleTest unit cases plus the 17-scenario Python integration suite.
+
+### Sanitizer build
+
+Address and Undefined-Behaviour sanitizers are wired up behind a CMake option
+so they are easy to enable for review or CI:
+
+```bash
+cmake -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DFTD_SANITIZE=ON
+cmake --build build-san
+ctest --test-dir build-san --output-on-failure
+```
 
 ## Usage
 
@@ -51,22 +59,15 @@ C11 compiler.
 
 ```bash
 fservd -d <directory> [-p <port>] [-v]
-
-  -d DIR   Directory containing files to serve (required)
+  -d DIR   Directory to serve files from (required)
   -p PORT  Listen port (default: 8080)
   -v       Verbose/debug logging
-```
-
-Example:
-```bash
-./fservd -d /opt/firmware/ -p 8080
 ```
 
 ### Client (fget)
 
 ```bash
 fget -f <filename> [-h <host>] [-p <port>] [-o <output>] [-d] [-v]
-
   -f FILE   Remote filename to download (required)
   -h HOST   Server hostname/IP (default: localhost)
   -p PORT   Server port (default: 8080)
@@ -75,151 +76,173 @@ fget -f <filename> [-h <host>] [-p <port>] [-o <output>] [-d] [-v]
   -v        Verbose/debug logging
 ```
 
-Examples:
 ```bash
 # Full download
-./fget -h 192.168.1.100 -p 8080 -f firmware_v2.3.bin
+./build/fget -h 192.168.1.100 -p 8080 -f firmware_v2.3.bin
 
-# Delta download (requires existing local copy)
-./fget -h 192.168.1.100 -p 8080 -f firmware_v2.4.bin -o firmware.bin -d
+# Delta download — requires an existing local copy at the output path
+./build/fget -h 192.168.1.100 -p 8080 -f firmware_v2.4.bin -o firmware.bin -d
 ```
 
-## Design Decisions
+## Design Notes
 
-### Protocol
+The rewrite is deliberately compact (~2300 LoC across `include/` and `src/`)
+and leans on five modern-C++ choices that are visible at a glance:
 
-Binary protocol over TCP with explicit message framing:
+### 1. `std::jthread` + `std::stop_token` + `std::counting_semaphore`
 
-```
-[4 bytes: length (network order)][1 byte: type][payload]
-```
+The server runs one `std::jthread` per connection, owned by the `Server`
+object. There are no detached threads: each worker is tracked with a
+completion flag, finished workers are joined and removed under connection
+churn, and shutdown requests stop on remaining `jthread`s before RAII joins
+them. A `std::counting_semaphore<32>` meters connection capacity — over-cap
+clients receive an explicit `MSG_ERROR("server busy, try again later")`
+frame and the socket is closed, which the client retry loop honours
+(integration test 12).
 
-**Why binary, not text?** This is firmware distribution tooling for an embedded
-environment. Binary framing is natural, efficient, and avoids the overhead and
-ambiguity of text parsing. Every embedded engineer reading this code will
-recognize the pattern.
+Signal delivery to the acceptor uses the self-pipe trick: the SIGINT/SIGTERM
+handler writes one byte to a pipe; the accept loop `poll()`s on the listen
+socket and the pipe read end, so a signal cleanly wakes the loop without
+relying on `EINTR` semantics. SIGPIPE is ignored so peer disconnects surface
+through `errno` from `write(2)` instead of killing the process. Accepted
+sockets have receive and send timeouts, and handlers check their stop token
+between transfer chunks.
 
-**Message framing** is critical because TCP is a byte stream, not a message
-stream. The 4-byte length prefix ensures the receiver always knows exactly how
-many bytes to expect, handling partial reads correctly.
+See [src/server/server.cpp](src/server/server.cpp) and
+[src/server/handler.cpp](src/server/handler.cpp).
 
-### Concurrency: Thread-per-connection
+### 2. `Result<T, ErrorCode>` for fallible operations
 
-Each client connection is handled by a detached thread. A global atomic counter
-enforces a maximum of 32 simultaneous connections. If the limit is reached, the
-server sends an explicit error message ("server busy") before closing — the
-client knows what happened and can retry.
+A 70-line `Result<T, ErrorCode>` at [include/ftd/result.hpp](include/ftd/result.hpp)
+replaces the C original's `int -1 / -2 / 0` conventions. Every error path
+carries an `ErrorCode` enum with a stable wire-string mapping, so server
+handlers can serialise their failures into `MSG_ERROR` payloads without
+duplicating "what does -2 mean" logic. Exceptions are reserved for
+unrecoverable startup failures (bind, listen) at the lifecycle boundary.
 
-**Why not a thread pool?** For ≤20 concurrent connections, thread creation
-overhead is negligible. Thread-per-connection is simpler code, fewer
-synchronization primitives. Thread pool would be warranted at 100+ connections.
+`recv_message` returns `Result<std::optional<Message>>` so a clean peer
+disconnect (the inner `std::nullopt`) stays distinguishable from an I/O
+error — this is what lets the idle-timeout test (test 13) pass without
+heuristics.
 
-**Why not epoll/select?** Same reasoning — the added complexity isn't justified
-for this connection count. The design documents this as a future scaling path.
+When this codebase moves to C++23, the entire type can be replaced by
+`std::expected` with no other changes.
 
-### CRC32 Integrity
+### 3. `std::span<std::byte>` and explicit byte-order encoding
 
-Every file transfer includes a CRC32 checksum computed by the server and
-verified by the client after download. The CRC32 implementation is
-self-contained (~20 lines) with no external dependencies — no zlib required.
+All wire I/O accepts `std::span<const std::byte>` and produces
+`std::vector<std::byte>`. The `ByteReader`/`ByteWriter` helpers at
+[include/ftd/byte_io.hpp](include/ftd/byte_io.hpp) handle big-endian encoding
+via explicit byte shifts — never `std::byteswap`, never `htonl()`. This is
+intentional: the Python integration suite serialises frames with
+`struct.pack(">IB", …)` byte-for-byte, and the C++ implementation has to be
+binary-compatible without relying on host endianness assumptions.
 
-**Why CRC32 and not SHA-256?** CRC32 is sufficient for detecting data
-corruption (bit flips, truncation). This is integrity checking, not security.
-SHA-256 would be appropriate if we needed to verify file authenticity, but the
-factory automation network specifies a trusted network.
+The CRC32 is reimplemented from scratch with the ISO-HDLC polynomial
+`0xEDB88320`. The unit test pins it against the canonical
+`"123456789" → 0xCBF43926` vector. That single test is the wire format's
+contract anchor.
 
-### Atomic Writes
+### 4. RAII resource lifecycles
 
-Both full and delta downloads write to a `.part` temporary file, verify the
-CRC32 checksum, and only then `rename()` to the final path. If the transfer
-is interrupted or the checksum fails, the `.part` file is cleaned up and any
-existing good copy at the output path is preserved.
+Every owned OS resource is wrapped:
 
-### Delta Transfer
+- `ScopedFd` ([include/ftd/socket.hpp](include/ftd/socket.hpp)) for socket
+  and pipe file descriptors.
+- `PartFile` ([src/client/client.cpp](src/client/client.cpp)) for the
+  `<output>.part` download file. Its destructor unlinks the partial unless
+  `commit()` has been called, which makes "no stale .part on failure"
+  (integration test 10) the default behaviour rather than the exception
+  path.
+- `std::unique_ptr<addrinfo, AddrInfoDeleter>` for `getaddrinfo` results.
 
-When a client already has a previous version of a file, the delta mode
-dramatically reduces bandwidth:
+### 5. Wire-frozen integration tests as the contract
 
-1. **Client** divides its local file into 4KB blocks and computes a CRC32 for
-   each block
-2. **Client** sends the filename and all block checksums to the server
-3. **Server** compares each block's checksum against the current file:
-   - **Match** → emit a COPY instruction ("reuse your local block N")
-   - **Mismatch** → emit a DATA instruction (send the new block bytes)
-4. **Client** reconstructs the file from old blocks + new data, verifies CRC32
-
-**Real-world impact:** A 1MB firmware image with 10 changed bytes results in
-~8KB transferred instead of 1MB — a **99% bandwidth reduction**. On a factory
-LAN with 20 stations updating simultaneously, this is the difference between
-a 30-second batch update and a near-instant one.
-
-This is a simplified version of the rsync algorithm. The key simplification is
-using fixed-size aligned blocks (no rolling hash), which is appropriate because
-firmware images don't typically have insertions or deletions — they have in-place
-modifications at known offsets.
+The Python `test_integration.py` started from the C original and is registered
+as a CMake test alongside the GoogleTest unit suite. It packs and parses raw
+frames (`MSG_ERROR`, `MSG_DELTA_REQUEST`, `MSG_FILE_DATA`), runs a TCP proxy
+that injects "server busy" responses (test 12), detects idle-timeout
+disconnects via `select()` (test 13), and now includes malformed-frame,
+oversize-file, and strict CLI parsing coverage. Passing the original scenarios
+byte-for-byte was the primary acceptance criterion of the rewrite; the added
+scenarios document the stricter C++ validation.
 
 ## Project Structure
 
 ```
-├── Makefile               # Builds fservd + fget, runs tests
-├── common/
-│   ├── protocol.h         # Wire protocol definitions, constants
-│   ├── protocol.c         # Message framing, CRC32, I/O helpers
-│   └── log.h              # Logging macros (header-only)
-├── server/
-│   ├── server.c           # Accept loop, thread management, signals
-│   └── handler.c / .h     # Per-connection request handling
-├── client/
-│   └── client.c           # Connect, download, delta logic
-└── test/
-    └── test_integration.py # 13 end-to-end integration tests
+file-transfer-demo/
+├── CMakeLists.txt                  # cxx_std_20, -Werror, sanitizer option
+├── .clang-format / .clang-tidy     # style + lint configs
+├── include/ftd/                    # public headers
+│   ├── protocol.hpp                # constants, MessageType, Message
+│   ├── result.hpp                  # Result<T, ErrorCode>
+│   ├── byte_io.hpp                 # big-endian ByteReader / ByteWriter
+│   ├── crc32.hpp                   # ISO-HDLC CRC32 (no zlib)
+│   ├── socket.hpp                  # ScopedFd, EINTR-safe read/write
+│   ├── filename.hpp                # path-traversal validator
+│   └── log.hpp                     # fmt-based logger
+├── src/
+│   ├── common/                     # protocol, crc32, socket, filename
+│   ├── server/                     # main + Server + Handler
+│   └── client/                     # main + Client (file + delta)
+└── tests/
+    ├── unit/                       # GoogleTest unit tests
+    └── integration/                # 17-scenario Python integration suite
 ```
 
-## Testing
+## Wire Protocol (frozen)
 
-The integration test suite covers:
+Outer frame, network byte order:
+```
+[4 B length][1 B type][payload …]   length == 1 + payload_bytes
+```
 
-| # | Test | What it verifies |
-|---|---|---|
-| 1 | Small file transfer | Basic happy path |
-| 2 | Large file (2MB) | Multi-chunk streaming |
-| 3 | Empty file | Edge case: zero bytes |
-| 4 | Single byte file | Edge case: minimal file |
-| 5 | Nonexistent file | Error handling |
-| 6 | Path traversal | Security: `../../etc/passwd` rejected |
-| 7 | 10 concurrent clients | Concurrency correctness |
-| 8 | Delta transfer | Changed blocks only, correct reconstruction |
-| 9 | Delta without local file | Error: no silent fallback |
-| 10 | Atomic write | No `.part` file left on error |
-| 11 | Malformed delta block size | Server rejects invalid request and stays alive |
-| 12 | Server busy retry | Client retries with backoff when server is at capacity |
-| 13 | Idle client timeout | Idle connection is closed and capacity is freed |
+| Type   | Direction | Payload                                                           |
+|--------|-----------|-------------------------------------------------------------------|
+| `0x01` | C → S     | `[2 B name_len][name]`                                            |
+| `0x02` | S → C     | `[8 B size][4 B crc32]`                                           |
+| `0x03` | S → C     | `[4 B offset][2 B chunk_len][data]`                               |
+| `0x04` | S → C     | `[4 B final_crc32]`                                               |
+| `0x05` | S → C     | `[2 B err_len][error string]`                                     |
+| `0x10` | C → S     | `[2 B name_len][name][4 B blk_sz][4 B nblks][crc32 × N]`          |
+| `0x11` | S → C     | `[4 B n_instr][instructions...]`                                  |
 
-The canonical test entrypoint is **`make test`**, which runs the Python 3.9+
-integration suite in `test/test_integration.py`.
-The suite uses `unittest` with a custom sectioned runner for readable CLI output,
-and it remains compatible with `pytest` if you want to invoke it manually.
+Delta instructions (32 KB transfer chunks, 4 KB delta blocks):
 
-## Security Considerations
+- `COPY`: `[1 B 0x00][4 B block_idx]` — reuse the block from the client's
+  existing local file.
+- `DATA`: `[1 B 0x01][4 B len][bytes]` — server-supplied bytes.
 
-- **Path traversal protection**: Filenames containing `..`, `/`, or `\` are rejected
-- **Control character rejection**: Non-printable characters in filenames are rejected
-- **Bounded message size**: 8MB maximum prevents memory exhaustion
-- **Bounded connections**: 32 max prevents resource exhaustion
-- **No shell injection**: Filenames are never passed to shell commands
+## Security & Limitations
 
-## Limitations & Future Work
+- **Path traversal**: filenames containing `..`, `/`, `\`, or control chars
+  are rejected at the server boundary.
+- **Bounded message size**: 8 MB cap on a single frame; server rejects with
+  `MSG_ERROR` instead of allocating.
+- **Bounded connections**: 32-cap via `std::counting_semaphore`; clients
+  retry with exponential backoff.
+- **Protocol limits enforced**: full transfers above the 32-bit `FILE_DATA`
+  offset range are rejected instead of wrapping offsets.
+- **CRC32 ≠ authentication**: the integrity check guards against
+  truncation/bit-flips on a trusted factory LAN, not adversarial tampering.
+  TLS and signing would be appropriate before any deployment over an
+  untrusted network.
+- **No resumable transfers**: a dropped connection means a full restart.
+- **Fixed-block delta**: insertions/deletions are not handled efficiently;
+  a rolling hash (rsync) would be the natural next step.
 
-- **No TLS/encryption**: Appropriate for a trusted factory LAN, but would need
-  TLS for deployment over untrusted networks
-- **No resumable transfers**: If a connection drops mid-transfer, the client
-  must restart. Adding offset-based resume would be straightforward
-- **No file listing**: Client must know the filename. A LIST command would be
-  a natural extension
-- **No authentication**: Any client can connect and download. Access control
-  would be needed for multi-tenant environments
-- **Thread pool**: For 100+ concurrent connections, replace thread-per-connection
-  with a thread pool or epoll-based event loop
-- **Rolling hash for delta**: The current fixed-block approach doesn't handle
-  insertions/deletions well. A rolling hash (as in rsync) would handle
-  arbitrary modifications more efficiently
+## What's Different From The C Original
+
+For valid requests, behaviour and wire protocol remain compatible. The C++
+rewrite changes representation and tightens malformed-input handling:
+
+| Concern              | C original                              | C++20 rewrite                                          |
+|----------------------|------------------------------------------|---------------------------------------------------------|
+| Thread lifecycle     | `pthread_create` + detach + atomic count | tracked `std::jthread` workers; semaphore cap          |
+| Signal handling      | `volatile sig_atomic_t` polled by `poll` | nonblocking self-pipe + `poll` on listen/pipe fds      |
+| Error returns        | `int -1 / -2 / 0`                        | `Result<T, ErrorCode>` with wire-string mapping        |
+| Buffers              | `malloc` / `free` payload pointer        | `std::vector<std::byte>`, `std::span` at boundaries     |
+| File descriptors     | bare `int` + manual close                | `ScopedFd` RAII                                         |
+| Atomic write         | `rename(2)` after CRC                    | `PartFile` RAII unlinks on scope-exit unless committed |
+| Logging              | macros + `printf`                        | `{fmt}` + level enum                                    |
+| Build                | hand-rolled Makefile                     | target-based CMake with sanitizer option               |

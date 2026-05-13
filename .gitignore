@@ -1,0 +1,28 @@
+# Build outputs
+build/
+build-*/
+out/
+
+# CMake & IDE
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+.cache/
+compile_commands.json
+.vscode/
+.idea/
+
+# Binaries & debug symbols
+fservd
+fget
+*.o
+*.obj
+*.dSYM/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS
+.DS_Store
